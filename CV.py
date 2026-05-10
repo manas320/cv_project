@@ -1,0 +1,969 @@
+"""
+=============================================================================
+  REAL-TIME CAR SAFETY SYSTEM
+  Project: Speed of a Car/Object + Rear Obstacle Distance Detection
+  GUI: Tkinter (Mobile/Desktop compatible)
+  Language: Python 3.x
+
+  Features:
+    - Real-time vehicle speed estimation using optical flow (webcam)
+    - Rear obstacle distance estimation using ultrasonic sensor (HC-SR04)
+      OR simulated via camera-based depth estimation
+    - Live dashboard with animated gauges, alerts, and data logging
+    - Collision warning system with audio alerts
+    - Data export to CSV
+
+  Hardware (Optional for real deployment):
+    - Raspberry Pi / PC with webcam
+    - HC-SR04 Ultrasonic Sensor (GPIO pins 23 & 24)
+    - Buzzer on GPIO pin 17
+
+  Dependencies:
+    pip install opencv-python numpy pillow pygame RPi.GPIO (for Pi only)
+
+  Authors  : [Your Group Names Here]
+  Course   : [Your Course Name]
+  Date     : 2025
+=============================================================================
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import cv2
+import numpy as np
+import threading
+import time
+import math
+import csv
+import os
+import random
+from datetime import datetime
+from PIL import Image, ImageTk
+import queue
+
+# ─── Try importing GPIO (Raspberry Pi) & pygame ──────────────────────────────
+try:
+    import RPi.GPIO as GPIO
+    GPIO_AVAILABLE = True
+except ImportError:
+    GPIO_AVAILABLE = False
+
+try:
+    import pygame
+    pygame.mixer.init()
+    AUDIO_AVAILABLE = True
+except ImportError:
+    AUDIO_AVAILABLE = False
+
+# ─── Constants ────────────────────────────────────────────────────────────────
+TRIG_PIN       = 23          # GPIO pin for HC-SR04 trigger
+ECHO_PIN       = 24          # GPIO pin for HC-SR04 echo
+BUZZER_PIN     = 17          # GPIO buzzer pin
+SPEED_OF_SOUND = 34300       # cm/s
+FOCAL_LENGTH   = 615         # Camera focal length (pixels) — calibrate for your cam
+KNOWN_WIDTH    = 200         # Known width of reference object in pixels at 1m
+
+DANGER_DIST    = 50          # cm — DANGER zone
+WARNING_DIST   = 150         # cm — WARNING zone
+MAX_SPEED      = 200         # km/h — gauge max
+SPEED_LIMIT    = 120         # km/h — speed warning threshold
+
+PIXELS_PER_METER = 100       # Calibration: pixels per real-world meter
+FRAME_SCALE    = 0.5         # Scale factor to resize frame for processing
+UPDATE_INTERVAL = 50         # ms — GUI refresh rate
+
+# ─── GPIO Setup ───────────────────────────────────────────────────────────────
+def setup_gpio():
+    if not GPIO_AVAILABLE:
+        return
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(TRIG_PIN, GPIO.OUT)
+    GPIO.setup(ECHO_PIN, GPIO.IN)
+    GPIO.setup(BUZZER_PIN, GPIO.OUT)
+    GPIO.output(TRIG_PIN, False)
+    GPIO.output(BUZZER_PIN, False)
+    time.sleep(0.5)
+
+def cleanup_gpio():
+    if GPIO_AVAILABLE:
+        GPIO.cleanup()
+
+# ─── Ultrasonic Distance Measurement ──────────────────────────────────────────
+def measure_distance_ultrasonic():
+    """Measure distance using HC-SR04 ultrasonic sensor."""
+    if not GPIO_AVAILABLE:
+        return None
+
+    GPIO.output(TRIG_PIN, True)
+    time.sleep(0.00001)
+    GPIO.output(TRIG_PIN, False)
+
+    pulse_start = time.time()
+    pulse_end   = time.time()
+    timeout     = time.time() + 0.04  # 40ms timeout
+
+    while GPIO.input(ECHO_PIN) == 0:
+        pulse_start = time.time()
+        if pulse_start > timeout:
+            return None
+
+    timeout = time.time() + 0.04
+    while GPIO.input(ECHO_PIN) == 1:
+        pulse_end = time.time()
+        if pulse_end > timeout:
+            return None
+
+    duration = pulse_end - pulse_start
+    distance = (duration * SPEED_OF_SOUND) / 2
+    return round(distance, 1)
+
+# ─── Optical Flow Speed Estimator ─────────────────────────────────────────────
+class SpeedEstimator:
+    """
+    Estimates object/vehicle speed using Lucas-Kanade Optical Flow.
+    Works with a standard webcam. Tracks feature points between consecutive
+    frames and converts pixel displacement to real-world speed (km/h).
+    """
+
+    def __init__(self, fps=30, ppm=PIXELS_PER_METER):
+        self.fps            = fps
+        self.ppm            = ppm           # pixels per meter
+        self.prev_gray      = None
+        self.prev_pts       = None
+        self.speed_kmh      = 0.0
+        self.speed_history  = []
+        self.frame_count    = 0
+
+        # Lucas-Kanade optical flow parameters
+        self.lk_params = dict(
+            winSize   = (21, 21),
+            maxLevel  = 3,
+            criteria  = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+        )
+        # Shi-Tomasi corner detection parameters
+        self.feature_params = dict(
+            maxCorners   = 100,
+            qualityLevel = 0.3,
+            minDistance  = 7,
+            blockSize    = 7
+        )
+
+    def estimate(self, frame):
+        """Process a frame and return estimated speed in km/h."""
+        small  = cv2.resize(frame, (0, 0), fx=FRAME_SCALE, fy=FRAME_SCALE)
+        gray   = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        self.frame_count += 1
+
+        if self.prev_gray is None:
+            self.prev_gray = gray
+            self.prev_pts  = cv2.goodFeaturesToTrack(gray, mask=None, **self.feature_params)
+            return 0.0, frame
+
+        if self.prev_pts is None or len(self.prev_pts) < 5:
+            self.prev_pts = cv2.goodFeaturesToTrack(gray, mask=None, **self.feature_params)
+            self.prev_gray = gray
+            return self.speed_kmh, frame
+
+        # Calculate optical flow
+        next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+            self.prev_gray, gray, self.prev_pts, None, **self.lk_params
+        )
+
+        if next_pts is None:
+            self.prev_gray = gray
+            return self.speed_kmh, frame
+
+        good_new  = next_pts[status == 1]
+        good_prev = self.prev_pts[status == 1]
+
+        if len(good_new) < 3:
+            self.prev_pts  = cv2.goodFeaturesToTrack(gray, mask=None, **self.feature_params)
+            self.prev_gray = gray
+            return self.speed_kmh, frame
+
+        # Compute displacements
+        displacements = np.linalg.norm(good_new - good_prev, axis=1)
+        median_disp   = np.median(displacements)             # pixels per frame
+
+        # Convert: pixels/frame → m/s → km/h
+        meters_per_frame = median_disp / (self.ppm * FRAME_SCALE)
+        meters_per_sec   = meters_per_frame * self.fps
+        kmh              = meters_per_sec * 3.6
+
+        # Smooth speed over last 10 readings
+        self.speed_history.append(kmh)
+        if len(self.speed_history) > 10:
+            self.speed_history.pop(0)
+        self.speed_kmh = round(np.mean(self.speed_history), 1)
+
+        # Draw flow vectors on frame
+        mask = np.zeros_like(frame)
+        for new, prev in zip(good_new / FRAME_SCALE, good_prev / FRAME_SCALE):
+            a, b = new.ravel().astype(int)
+            c, d = prev.ravel().astype(int)
+            cv2.arrowedLine(frame, (c, d), (a, b), (0, 255, 100), 2, tipLength=0.4)
+            cv2.circle(frame, (a, b), 3, (0, 200, 255), -1)
+
+        # Refresh feature points every 15 frames
+        if self.frame_count % 15 == 0:
+            self.prev_pts = cv2.goodFeaturesToTrack(gray, mask=None, **self.feature_params)
+        else:
+            self.prev_pts = good_new.reshape(-1, 1, 2)
+
+        self.prev_gray = gray
+        return self.speed_kmh, frame
+
+# ─── Camera-Based Distance Estimator ──────────────────────────────────────────
+class DistanceEstimator:
+    """
+    Estimates distance to rear obstacle using contour detection.
+    Falls back to ultrasonic sensor if GPIO is available.
+    Principle: uses apparent width of detected objects vs known real width.
+      Distance = (Known_Width * Focal_Length) / Perceived_Width_in_pixels
+    """
+
+    def __init__(self, focal_length=FOCAL_LENGTH, known_width_cm=30):
+        self.focal_length   = focal_length
+        self.known_width_cm = known_width_cm   # real width of reference object
+        self.distance_cm    = 999.0
+        self.dist_history   = []
+
+    def estimate(self, frame):
+        """Return estimated distance in cm and annotated frame."""
+        # Prefer hardware ultrasonic sensor
+        hw_dist = measure_distance_ultrasonic()
+        if hw_dist is not None:
+            self.distance_cm = hw_dist
+            return hw_dist, frame
+
+        # Software fallback: detect largest contour in ROI
+        h, w = frame.shape[:2]
+        roi   = frame[h//2:, :]           # bottom half = rear camera view
+
+        gray  = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur  = cv2.GaussianBlur(gray, (7, 7), 0)
+        edges = cv2.Canny(blur, 50, 150)
+
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(largest) > 500:
+                x, y, cw, ch = cv2.boundingRect(largest)
+                if cw > 20:
+                    dist = (self.known_width_cm * self.focal_length) / cw
+                    dist = round(dist, 1)
+
+                    # Smooth
+                    self.dist_history.append(dist)
+                    if len(self.dist_history) > 8:
+                        self.dist_history.pop(0)
+                    self.distance_cm = round(np.mean(self.dist_history), 1)
+
+                    # Draw bounding box on frame
+                    ry = y + h // 2
+                    cv2.rectangle(frame, (x, ry), (x + cw, ry + ch), (0, 120, 255), 2)
+                    cv2.putText(frame, f"{self.distance_cm} cm",
+                                (x, ry - 10), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.7, (0, 120, 255), 2)
+
+        return self.distance_cm, frame
+
+# ─── Data Logger ──────────────────────────────────────────────────────────────
+class DataLogger:
+    def __init__(self):
+        self.records = []
+        self.start_time = time.time()
+
+    def log(self, speed, distance, alert):
+        self.records.append({
+            "timestamp": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+            "elapsed_s": round(time.time() - self.start_time, 2),
+            "speed_kmh": speed,
+            "distance_cm": distance,
+            "alert": alert
+        })
+
+    def export_csv(self, path):
+        if not self.records:
+            return False
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=self.records[0].keys())
+            writer.writeheader()
+            writer.writerows(self.records)
+        return True
+
+# ─── Main Application GUI ──────────────────────────────────────────────────────
+class CarSafetyApp(tk.Tk):
+    """
+    Main GUI Application — Real-Time Car Safety Dashboard
+    Displays: Speed Gauge | Distance Gauge | Live Camera Feed | Alerts | Data Log
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.title("Real-Time Car Safety System")
+        self.configure(bg="#0A0E1A")
+        self.resizable(True, True)
+
+        # ── State variables ──
+        self.running         = False
+        self.camera_active   = False
+        self.speed_kmh       = tk.DoubleVar(value=0.0)
+        self.distance_cm     = tk.DoubleVar(value=999.0)
+        self.alert_msg       = tk.StringVar(value="System Ready")
+        self.alert_color     = "#00FF88"
+        self.sim_mode        = tk.BooleanVar(value=True)   # simulation if no camera
+        self.cap             = None
+        self.frame_queue     = queue.Queue(maxsize=2)
+        self.speed_est       = SpeedEstimator()
+        self.dist_est        = DistanceEstimator()
+        self.logger          = DataLogger()
+        self.speed_data      = [0.0] * 60    # 60-point history for graph
+        self.dist_data       = [999.0] * 60
+        self.last_buzz_time  = 0
+
+        # ── Simulation variables ──
+        self._sim_speed      = 0.0
+        self._sim_dist       = 300.0
+        self._sim_direction  = 1
+
+        setup_gpio()
+        self._build_ui()
+        self._start_update_loop()
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  UI CONSTRUCTION
+    # ══════════════════════════════════════════════════════════════════════════
+    def _build_ui(self):
+        self.geometry("1100x720")
+        self.minsize(900, 600)
+
+        # ── Fonts ──
+        title_font  = ("Courier New", 11, "bold")
+        gauge_font  = ("Courier New", 28, "bold")
+        label_font  = ("Courier New", 9)
+        small_font  = ("Courier New", 8)
+        alert_font  = ("Courier New", 13, "bold")
+
+        # ── Top header bar ──
+        header = tk.Frame(self, bg="#060912", height=50)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+
+        tk.Label(header, text="🚗  REAL-TIME CAR SAFETY SYSTEM",
+                 font=("Courier New", 14, "bold"),
+                 bg="#060912", fg="#00FF88").pack(side="left", padx=20, pady=12)
+
+        self.clock_lbl = tk.Label(header, text="", font=label_font,
+                                   bg="#060912", fg="#446688")
+        self.clock_lbl.pack(side="right", padx=20)
+
+        self.status_lbl = tk.Label(header, text="● OFFLINE",
+                                    font=("Courier New", 10, "bold"),
+                                    bg="#060912", fg="#FF4444")
+        self.status_lbl.pack(side="right", padx=10)
+
+        # ── Main content area ──
+        content = tk.Frame(self, bg="#0A0E1A")
+        content.pack(fill="both", expand=True, padx=10, pady=5)
+
+        # ── Left column: controls + log ──
+        left = tk.Frame(content, bg="#0A0E1A", width=220)
+        left.pack(side="left", fill="y", padx=(0, 8))
+        left.pack_propagate(False)
+
+        # Control panel
+        ctrl_frame = tk.LabelFrame(left, text=" CONTROLS ",
+                                    bg="#0A0E1A", fg="#00FF88",
+                                    font=label_font,
+                                    relief="solid", bd=1,
+                                    highlightcolor="#00FF88")
+        ctrl_frame.pack(fill="x", pady=(0, 8))
+
+        self.start_btn = tk.Button(ctrl_frame, text="▶  START SYSTEM",
+                                    bg="#003322", fg="#00FF88",
+                                    font=("Courier New", 9, "bold"),
+                                    activebackground="#005533",
+                                    activeforeground="#00FF88",
+                                    relief="flat", bd=0, pady=8,
+                                    cursor="hand2",
+                                    command=self.toggle_system)
+        self.start_btn.pack(fill="x", padx=8, pady=6)
+
+        tk.Checkbutton(ctrl_frame, text="Simulation Mode",
+                       variable=self.sim_mode,
+                       bg="#0A0E1A", fg="#8899AA",
+                       selectcolor="#0A0E1A",
+                       activebackground="#0A0E1A",
+                       font=small_font).pack(anchor="w", padx=8, pady=2)
+
+        tk.Button(ctrl_frame, text="📁  Export CSV",
+                   bg="#0A1A2A", fg="#4488CC",
+                   font=small_font, relief="flat",
+                   cursor="hand2",
+                   command=self.export_data).pack(fill="x", padx=8, pady=4)
+
+        tk.Button(ctrl_frame, text="🔄  Reset Logger",
+                   bg="#0A1A2A", fg="#886644",
+                   font=small_font, relief="flat",
+                   cursor="hand2",
+                   command=self._reset_logger).pack(fill="x", padx=8, pady=2)
+
+        # Calibration
+        calib_frame = tk.LabelFrame(left, text=" CALIBRATION ",
+                                     bg="#0A0E1A", fg="#4488CC",
+                                     font=label_font, relief="solid", bd=1)
+        calib_frame.pack(fill="x", pady=(0, 8))
+
+        tk.Label(calib_frame, text="Pixels/Meter:", bg="#0A0E1A",
+                 fg="#8899AA", font=small_font).pack(anchor="w", padx=8, pady=(4,0))
+        self.ppm_var = tk.StringVar(value=str(PIXELS_PER_METER))
+        tk.Entry(calib_frame, textvariable=self.ppm_var,
+                 bg="#111827", fg="#00FF88", font=small_font,
+                 insertbackground="#00FF88", relief="flat", bd=4).pack(fill="x", padx=8, pady=2)
+
+        tk.Label(calib_frame, text="Known Width (cm):", bg="#0A0E1A",
+                 fg="#8899AA", font=small_font).pack(anchor="w", padx=8, pady=(4,0))
+        self.kw_var = tk.StringVar(value="30")
+        tk.Entry(calib_frame, textvariable=self.kw_var,
+                 bg="#111827", fg="#00FF88", font=small_font,
+                 insertbackground="#00FF88", relief="flat", bd=4).pack(fill="x", padx=8, pady=2)
+
+        tk.Button(calib_frame, text="Apply Calibration",
+                   bg="#0A1A2A", fg="#4488CC",
+                   font=small_font, relief="flat",
+                   cursor="hand2",
+                   command=self._apply_calibration).pack(fill="x", padx=8, pady=6)
+
+        # Log panel
+        log_frame = tk.LabelFrame(left, text=" EVENT LOG ",
+                                   bg="#0A0E1A", fg="#4488CC",
+                                   font=label_font, relief="solid", bd=1)
+        log_frame.pack(fill="both", expand=True)
+
+        self.log_text = tk.Text(log_frame, bg="#060912", fg="#446688",
+                                 font=("Courier New", 7),
+                                 relief="flat", bd=0, wrap="word",
+                                 state="disabled")
+        self.log_text.pack(fill="both", expand=True, padx=4, pady=4)
+        sb = tk.Scrollbar(log_frame, command=self.log_text.yview,
+                          bg="#111827", troughcolor="#060912")
+        sb.pack(side="right", fill="y")
+        self.log_text.config(yscrollcommand=sb.set)
+
+        # ── Center column: gauges + alert ──
+        center = tk.Frame(content, bg="#0A0E1A")
+        center.pack(side="left", fill="both", expand=True, padx=4)
+
+        # Alert bar
+        self.alert_frame = tk.Frame(center, bg="#002211", height=50)
+        self.alert_frame.pack(fill="x", pady=(0, 8))
+        self.alert_frame.pack_propagate(False)
+
+        self.alert_lbl = tk.Label(self.alert_frame,
+                                   textvariable=self.alert_msg,
+                                   font=alert_font,
+                                   bg="#002211", fg="#00FF88")
+        self.alert_lbl.pack(fill="both", expand=True)
+
+        # Gauges row
+        gauges_frame = tk.Frame(center, bg="#0A0E1A")
+        gauges_frame.pack(fill="x")
+
+        # Speed gauge canvas
+        spd_box = tk.LabelFrame(gauges_frame, text=" VEHICLE SPEED ",
+                                  bg="#0A0E1A", fg="#00FF88",
+                                  font=label_font, relief="solid", bd=1)
+        spd_box.pack(side="left", fill="both", expand=True, padx=(0, 4))
+
+        self.speed_canvas = tk.Canvas(spd_box, bg="#060912",
+                                       highlightthickness=0, height=220)
+        self.speed_canvas.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self.speed_val_lbl = tk.Label(spd_box,
+                                       text="0.0 km/h",
+                                       font=gauge_font,
+                                       bg="#0A0E1A", fg="#00FF88")
+        self.speed_val_lbl.pack(pady=(0, 4))
+
+        # Distance gauge canvas
+        dist_box = tk.LabelFrame(gauges_frame, text=" REAR OBSTACLE DISTANCE ",
+                                  bg="#0A0E1A", fg="#FF6600",
+                                  font=label_font, relief="solid", bd=1)
+        dist_box.pack(side="left", fill="both", expand=True, padx=(4, 0))
+
+        self.dist_canvas = tk.Canvas(dist_box, bg="#060912",
+                                      highlightthickness=0, height=220)
+        self.dist_canvas.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self.dist_val_lbl = tk.Label(dist_box,
+                                      text="--- cm",
+                                      font=gauge_font,
+                                      bg="#0A0E1A", fg="#FF6600")
+        self.dist_val_lbl.pack(pady=(0, 4))
+
+        # Mini graph
+        graph_frame = tk.LabelFrame(center, text=" TREND GRAPH (Last 60 readings) ",
+                                     bg="#0A0E1A", fg="#446688",
+                                     font=label_font, relief="solid", bd=1)
+        graph_frame.pack(fill="both", expand=True, pady=(8, 0))
+
+        self.graph_canvas = tk.Canvas(graph_frame, bg="#060912",
+                                       highlightthickness=0)
+        self.graph_canvas.pack(fill="both", expand=True, padx=4, pady=4)
+
+        # ── Right column: camera feed + stats ──
+        right = tk.Frame(content, bg="#0A0E1A", width=300)
+        right.pack(side="right", fill="y", padx=(8, 0))
+        right.pack_propagate(False)
+
+        cam_frame = tk.LabelFrame(right, text=" CAMERA FEED ",
+                                   bg="#0A0E1A", fg="#446688",
+                                   font=label_font, relief="solid", bd=1)
+        cam_frame.pack(fill="x")
+
+        self.cam_label = tk.Label(cam_frame, bg="#060912",
+                                   text="[ NO CAMERA ]",
+                                   fg="#334455", font=small_font)
+        self.cam_label.pack(fill="x", padx=4, pady=4)
+        self.cam_label.config(width=35, height=15)
+
+        # Stats panel
+        stats_frame = tk.LabelFrame(right, text=" SESSION STATS ",
+                                     bg="#0A0E1A", fg="#446688",
+                                     font=label_font, relief="solid", bd=1)
+        stats_frame.pack(fill="x", pady=(8, 0))
+
+        stats = [
+            ("Max Speed:",     "max_speed_lbl",  "#00FF88"),
+            ("Min Distance:",  "min_dist_lbl",   "#FF6600"),
+            ("Alerts Fired:",  "alert_count_lbl","#FF4444"),
+            ("Data Points:",   "data_pts_lbl",   "#4488CC"),
+            ("Session Time:",  "session_lbl",    "#886644"),
+        ]
+        for label_text, attr, color in stats:
+            row = tk.Frame(stats_frame, bg="#0A0E1A")
+            row.pack(fill="x", padx=8, pady=2)
+            tk.Label(row, text=label_text, bg="#0A0E1A",
+                     fg="#446688", font=small_font, width=14,
+                     anchor="w").pack(side="left")
+            lbl = tk.Label(row, text="---", bg="#0A0E1A",
+                            fg=color, font=("Courier New", 8, "bold"),
+                            anchor="e")
+            lbl.pack(side="right")
+            setattr(self, attr, lbl)
+
+        self.max_speed   = 0.0
+        self.min_dist    = 9999.0
+        self.alert_count = 0
+        self.session_start = time.time()
+
+        self._log("System initialized.")
+        self._log(f"GPIO: {'Available' if GPIO_AVAILABLE else 'Not available (simulation)'}")
+        self._log(f"Audio: {'Available' if AUDIO_AVAILABLE else 'Disabled'}")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  SYSTEM CONTROL
+    # ══════════════════════════════════════════════════════════════════════════
+    def toggle_system(self):
+        if not self.running:
+            self.running = True
+            self.start_btn.config(text="⏹  STOP SYSTEM", bg="#330000", fg="#FF4444")
+            self.status_lbl.config(text="● ONLINE", fg="#00FF88")
+            self._log("System STARTED.")
+
+            if not self.sim_mode.get():
+                self._start_camera()
+            else:
+                self._log("Running in SIMULATION mode.")
+        else:
+            self.running = False
+            self.start_btn.config(text="▶  START SYSTEM", bg="#003322", fg="#00FF88")
+            self.status_lbl.config(text="● OFFLINE", fg="#FF4444")
+            self._stop_camera()
+            self._log("System STOPPED.")
+
+    def _start_camera(self):
+        self.cap = cv2.VideoCapture(0)
+        if not self.cap.isOpened():
+            self._log("WARNING: Camera not found. Switching to simulation.")
+            self.sim_mode.set(True)
+            self.cap = None
+            return
+        self.camera_active = True
+        self._log("Camera opened successfully.")
+        t = threading.Thread(target=self._camera_thread, daemon=True)
+        t.start()
+
+    def _stop_camera(self):
+        self.camera_active = False
+        if self.cap:
+            self.cap.release()
+            self.cap = None
+
+    def _camera_thread(self):
+        """Background thread: captures frames, estimates speed & distance."""
+        fps_time = time.time()
+        frame_count = 0
+        while self.camera_active and self.running:
+            ret, frame = self.cap.read()
+            if not ret:
+                continue
+
+            frame_count += 1
+            elapsed = time.time() - fps_time
+            if elapsed > 0:
+                fps = frame_count / elapsed
+                self.speed_est.fps = max(1, fps)
+
+            # Estimate speed & distance
+            speed, annotated = self.speed_est.estimate(frame.copy())
+            dist, annotated  = self.dist_est.estimate(annotated)
+
+            # Put in queue (non-blocking)
+            if not self.frame_queue.full():
+                frame_queue_item = (speed, dist, annotated)
+                self.frame_queue.put(frame_queue_item)
+
+    def _simulate_step(self):
+        """Generate realistic-looking simulation data."""
+        # Simulate speed: gradual acceleration/deceleration
+        self._sim_speed += random.uniform(-3, 5) * self._sim_direction
+        self._sim_speed  = max(0, min(160, self._sim_speed))
+        if random.random() < 0.01:
+            self._sim_direction *= -1
+
+        # Simulate distance: obstacle approaching/receding
+        self._sim_dist += random.uniform(-8, 6)
+        self._sim_dist  = max(20, min(400, self._sim_dist))
+
+        return round(self._sim_speed, 1), round(self._sim_dist, 1)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  MAIN UPDATE LOOP
+    # ══════════════════════════════════════════════════════════════════════════
+    def _start_update_loop(self):
+        self._update()
+
+    def _update(self):
+        """Called every UPDATE_INTERVAL ms to refresh the entire UI."""
+        # Update clock
+        self.clock_lbl.config(text=datetime.now().strftime("%Y-%m-%d  %H:%M:%S"))
+
+        if self.running:
+            # Get data
+            if self.sim_mode.get():
+                speed, dist = self._simulate_step()
+            else:
+                try:
+                    speed, dist, frame = self.frame_queue.get_nowait()
+                    self._display_frame(frame)
+                except queue.Empty:
+                    speed = self.speed_kmh.get()
+                    dist  = self.distance_cm.get()
+
+            self.speed_kmh.set(speed)
+            self.distance_cm.set(dist)
+
+            # Update stats
+            self.max_speed = max(self.max_speed, speed)
+            if dist < 900:
+                self.min_dist = min(self.min_dist, dist)
+
+            # Determine alert
+            alert, color = self._compute_alert(speed, dist)
+            self.alert_msg.set(alert)
+            self._set_alert_style(color)
+
+            # Log data
+            self.logger.log(speed, dist, alert)
+            self.speed_data.append(speed)
+            self.dist_data.append(dist)
+            self.speed_data.pop(0)
+            self.dist_data.pop(0)
+
+            # Trigger buzzer if danger
+            self._handle_buzzer(dist)
+
+            # Update all widgets
+            self._draw_speed_gauge(speed)
+            self._draw_dist_gauge(dist)
+            self._draw_graph()
+            self._update_stats()
+            self._update_labels(speed, dist)
+
+        self.after(UPDATE_INTERVAL, self._update)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  ALERT LOGIC
+    # ══════════════════════════════════════════════════════════════════════════
+    def _compute_alert(self, speed, dist):
+        if dist <= DANGER_DIST:
+            self.alert_count += 1
+            self._log(f"⚠ DANGER! Distance={dist}cm, Speed={speed}km/h")
+            return f"🔴  COLLISION DANGER!  Distance: {dist} cm", "#FF2200"
+        elif dist <= WARNING_DIST:
+            return f"🟡  CAUTION — Obstacle at {dist} cm", "#FFAA00"
+        elif speed > SPEED_LIMIT:
+            self.alert_count += 1
+            self._log(f"⚠ OVER SPEED! {speed} km/h")
+            return f"⚡  OVER SPEED LIMIT — {speed} km/h", "#FF6600"
+        else:
+            return f"✅  All Systems Normal  |  {speed} km/h  |  {dist} cm", "#00FF88"
+
+    def _set_alert_style(self, color):
+        bg = "#1A0000" if color in ("#FF2200", "#FF6600") else \
+             "#1A1000" if color == "#FFAA00" else "#001A0D"
+        self.alert_frame.config(bg=bg)
+        self.alert_lbl.config(bg=bg, fg=color)
+
+    def _handle_buzzer(self, dist):
+        if not GPIO_AVAILABLE:
+            return
+        now = time.time()
+        if dist <= DANGER_DIST and now - self.last_buzz_time > 0.3:
+            GPIO.output(BUZZER_PIN, True)
+            time.sleep(0.1)
+            GPIO.output(BUZZER_PIN, False)
+            self.last_buzz_time = now
+        elif dist <= WARNING_DIST and now - self.last_buzz_time > 1.0:
+            GPIO.output(BUZZER_PIN, True)
+            time.sleep(0.05)
+            GPIO.output(BUZZER_PIN, False)
+            self.last_buzz_time = now
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  GAUGE DRAWING
+    # ══════════════════════════════════════════════════════════════════════════
+    def _draw_gauge(self, canvas, value, max_val, unit, arc_color,
+                     danger_thresh=None, warn_thresh=None):
+        """Generic arc-style gauge."""
+        canvas.delete("all")
+        w = canvas.winfo_width()
+        h = canvas.winfo_height()
+        if w < 10 or h < 10:
+            return
+
+        cx    = w // 2
+        cy    = int(h * 0.60)
+        r     = min(cx, cy) - 12
+        start = 210   # degrees
+        span  = 300   # degrees arc
+
+        # Background arc
+        canvas.create_arc(cx-r, cy-r, cx+r, cy+r,
+                           start=start, extent=-span,
+                           outline="#1A2433", style="arc", width=12)
+
+        # Colored arc (value)
+        ratio = min(value / max_val, 1.0)
+        angle = span * ratio
+
+        # Determine color
+        if danger_thresh and value >= danger_thresh:
+            color = "#FF2200"
+        elif warn_thresh and value >= warn_thresh:
+            color = "#FFAA00"
+        else:
+            color = arc_color
+
+        if angle > 0:
+            canvas.create_arc(cx-r, cy-r, cx+r, cy+r,
+                               start=start, extent=-angle,
+                               outline=color, style="arc", width=12,
+                               dash=() )
+
+        # Needle
+        needle_angle = math.radians(start - angle)
+        nx = cx + (r - 16) * math.cos(needle_angle)
+        ny = cy - (r - 16) * math.sin(needle_angle)
+        canvas.create_line(cx, cy, nx, ny, fill=color, width=3)
+        canvas.create_oval(cx-5, cy-5, cx+5, cy+5, fill=color, outline="")
+
+        # Tick marks
+        for i in range(11):
+            a  = math.radians(start - (span / 10) * i)
+            x1 = cx + (r - 20) * math.cos(a)
+            y1 = cy - (r - 20) * math.sin(a)
+            x2 = cx + (r - 28) * math.cos(a)
+            y2 = cy - (r - 28) * math.sin(a)
+            canvas.create_line(x1, y1, x2, y2, fill="#2A3A4A", width=1)
+
+            # Tick labels at each 10%
+            if i % 2 == 0:
+                lx = cx + (r - 38) * math.cos(a)
+                ly = cy - (r - 38) * math.sin(a)
+                canvas.create_text(lx, ly,
+                                    text=str(int(max_val * i / 10)),
+                                    fill="#334455", font=("Courier New", 7))
+
+    def _draw_speed_gauge(self, speed):
+        self._draw_gauge(self.speed_canvas, speed, MAX_SPEED, "km/h",
+                          "#00FF88", SPEED_LIMIT + 20, SPEED_LIMIT)
+
+    def _draw_dist_gauge(self, dist):
+        # For distance: danger is SMALL, so invert display
+        display_dist = max(0, min(dist, 400))
+        # Show as "closeness" risk: 400 - dist (higher bar = closer = more danger)
+        risk = max(0, 400 - display_dist)
+        self._draw_gauge(self.dist_canvas, risk, 380, "cm",
+                          "#FF6600", 400 - DANGER_DIST, 400 - WARNING_DIST)
+
+    def _update_labels(self, speed, dist):
+        spd_color = "#FF2200" if speed > SPEED_LIMIT + 20 else \
+                    "#FFAA00" if speed > SPEED_LIMIT else "#00FF88"
+        self.speed_val_lbl.config(text=f"{speed:.1f} km/h", fg=spd_color)
+
+        dist_color = "#FF2200" if dist <= DANGER_DIST else \
+                     "#FFAA00" if dist <= WARNING_DIST else "#FF6600"
+        dist_str = f"{dist:.0f} cm" if dist < 900 else "--- cm"
+        self.dist_val_lbl.config(text=dist_str, fg=dist_color)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  TREND GRAPH
+    # ══════════════════════════════════════════════════════════════════════════
+    def _draw_graph(self):
+        c = self.graph_canvas
+        c.delete("all")
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 20 or h < 20:
+            return
+
+        mid    = h // 2
+        pad    = 30
+        n      = len(self.speed_data)
+
+        # Grid lines
+        for i in range(5):
+            y = pad + (h - 2 * pad) * i // 4
+            c.create_line(pad, y, w - pad, y, fill="#111827", dash=(2, 4))
+
+        # Axis labels
+        c.create_text(10, pad,      text=f"{MAX_SPEED}", fill="#334455", font=("Courier New", 6))
+        c.create_text(10, h//2,     text="0",            fill="#334455", font=("Courier New", 6))
+        c.create_text(w-10, pad,    text="400",          fill="#334455", font=("Courier New", 6), anchor="e")
+
+        # Speed line (green)
+        def to_coords_speed(idx, val):
+            x = pad + (w - 2*pad) * idx / (n - 1)
+            y = h - pad - (h - 2*pad) * (val / MAX_SPEED)
+            return x, y
+
+        # Distance line (orange) — shown on right scale
+        def to_coords_dist(idx, val):
+            x = pad + (w - 2*pad) * idx / (n - 1)
+            y = h - pad - (h - 2*pad) * (min(val, 400) / 400)
+            return x, y
+
+        # Draw speed
+        pts_s = [to_coords_speed(i, v) for i, v in enumerate(self.speed_data)]
+        for i in range(1, len(pts_s)):
+            c.create_line(pts_s[i-1][0], pts_s[i-1][1],
+                           pts_s[i][0],   pts_s[i][1],
+                           fill="#00FF88", width=2)
+
+        # Draw distance
+        pts_d = [to_coords_dist(i, v) for i, v in enumerate(self.dist_data)]
+        for i in range(1, len(pts_d)):
+            c.create_line(pts_d[i-1][0], pts_d[i-1][1],
+                           pts_d[i][0],   pts_d[i][1],
+                           fill="#FF6600", width=2, dash=(4, 2))
+
+        # Legend
+        c.create_line(pad, h-10, pad+20, h-10, fill="#00FF88", width=2)
+        c.create_text(pad+25, h-10, text="Speed (km/h)",
+                       fill="#00FF88", font=("Courier New", 7), anchor="w")
+        c.create_line(pad+120, h-10, pad+140, h-10,
+                       fill="#FF6600", width=2, dash=(4, 2))
+        c.create_text(pad+145, h-10, text="Distance (cm)",
+                       fill="#FF6600", font=("Courier New", 7), anchor="w")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  CAMERA DISPLAY
+    # ══════════════════════════════════════════════════════════════════════════
+    def _display_frame(self, frame):
+        try:
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            lw = self.cam_label.winfo_width()
+            lh = self.cam_label.winfo_height()
+            if lw > 10 and lh > 10:
+                img     = Image.fromarray(frame_rgb).resize((lw, lh))
+                imgtk   = ImageTk.PhotoImage(image=img)
+                self.cam_label.imgtk = imgtk
+                self.cam_label.config(image=imgtk, text="")
+        except Exception:
+            pass
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  STATS & LOG
+    # ══════════════════════════════════════════════════════════════════════════
+    def _update_stats(self):
+        elapsed = time.time() - self.session_start
+        mins    = int(elapsed // 60)
+        secs    = int(elapsed % 60)
+        self.max_speed_lbl.config(text=f"{self.max_speed:.1f} km/h")
+        md = f"{self.min_dist:.0f} cm" if self.min_dist < 9000 else "---"
+        self.min_dist_lbl.config(text=md)
+        self.alert_count_lbl.config(text=str(self.alert_count))
+        self.data_pts_lbl.config(text=str(len(self.logger.records)))
+        self.session_lbl.config(text=f"{mins:02d}:{secs:02d}")
+
+    def _log(self, msg):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", f"[{ts}] {msg}\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  CALIBRATION & EXPORT
+    # ══════════════════════════════════════════════════════════════════════════
+    def _apply_calibration(self):
+        try:
+            ppm = int(self.ppm_var.get())
+            kw  = float(self.kw_var.get())
+            self.speed_est.ppm          = ppm
+            self.dist_est.known_width_cm = kw
+            self._log(f"Calibration applied: PPM={ppm}, KnownWidth={kw}cm")
+        except ValueError:
+            messagebox.showerror("Error", "Invalid calibration values.")
+
+    def export_data(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile=f"car_safety_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        )
+        if path:
+            success = self.logger.export_csv(path)
+            if success:
+                self._log(f"Data exported: {os.path.basename(path)}")
+                messagebox.showinfo("Export", f"Data saved to:\n{path}")
+            else:
+                messagebox.showwarning("Export", "No data to export yet.")
+
+    def _reset_logger(self):
+        self.logger        = DataLogger()
+        self.max_speed     = 0.0
+        self.min_dist      = 9999.0
+        self.alert_count   = 0
+        self.session_start = time.time()
+        self._log("Logger reset.")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  CLEANUP
+    # ══════════════════════════════════════════════════════════════════════════
+    def on_close(self):
+        self.running = False
+        self._stop_camera()
+        cleanup_gpio()
+        self.destroy()
+
+
+# ─── Entry Point ──────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    app = CarSafetyApp()
+    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    app.mainloop()
